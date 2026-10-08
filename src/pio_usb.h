@@ -17,6 +17,13 @@ void pio_usb_host_restart(void);
 void pio_usb_host_deinit(void);
 uint32_t pio_usb_host_get_frame_number(void);
 
+// SOF-only mode lets another core keep the bus alive while this one can't run frames (eg during a
+// flash write). While enabled, pio_usb_host_frame() does nothing and the other core calls
+// pio_usb_host_sof_only_frame() every 1ms instead, which only sends SOF / keepalive and runs from RAM.
+void pio_usb_host_set_sof_only(bool enable);
+void pio_usb_host_sof_only_frame(void);
+uint32_t pio_usb_host_last_frame_us(void);
+
 // Call this every 1ms when skip_alarm_pool is true.
 void pio_usb_host_frame(void);
 

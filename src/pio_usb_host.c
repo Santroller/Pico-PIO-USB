@@ -36,6 +36,8 @@ static uint8_t sof_packet[4] = {USB_SYNC, USB_PID_SOF, 0x00, 0x10};
 static uint8_t sof_packet_encoded[4 * 2 * 7 / 6 + 2];
 static uint8_t sof_packet_encoded_len;
 static uint8_t keepalive_encoded[1];
+static volatile bool sof_only;
+static volatile uint32_t last_frame_us;
 
 static bool sof_timer(repeating_timer_t *_rt);
 
@@ -271,10 +273,55 @@ static int usb_setup_transaction(pio_port_t *pp, endpoint_t *ep);
 static int usb_in_transaction(pio_port_t *pp, endpoint_t *ep);
 static int usb_out_transaction(pio_port_t *pp, endpoint_t *ep);
 
-void __not_in_flash_func(pio_usb_host_frame)(void) {
+static void __no_inline_not_in_flash_func(next_sof_packet)(void) {
+  sof_count++;
+
+  // SOF counter is 11-bit
+  uint16_t const sof_count_11b = sof_count & 0x7ff;
+  sof_packet[2] = sof_count_11b & 0xff;
+  sof_packet[3] = (calc_usb_crc5(sof_count_11b) << 3) | (sof_count_11b >> 8);
+  sof_packet_encoded_len =
+      pio_usb_ll_encode_tx_data(sof_packet, sizeof(sof_packet), sof_packet_encoded);
+}
+
+void pio_usb_host_set_sof_only(bool enable) {
+  sof_only = enable;
+  __dmb();
+}
+
+uint32_t __no_inline_not_in_flash_func(pio_usb_host_last_frame_us)(void) {
+  return last_frame_us;
+}
+
+void __no_inline_not_in_flash_func(pio_usb_host_sof_only_frame)(void) {
   if (!timer_active) {
     return;
   }
+
+  pio_port_t *pp = PIO_USB_PIO_PORT(0);
+
+  for (int root_idx = 0; root_idx < PIO_USB_ROOT_PORT_CNT; root_idx++) {
+    root_port_t *root = PIO_USB_ROOT_PORT(root_idx);
+    if (!(root->initialized && root->connected && !root->suspended)) {
+      continue;
+    }
+    configure_root_port(pp, root);
+    if (root->is_fullspeed) {
+      pio_usb_bus_usb_transfer(pp, sof_packet_encoded, sof_packet_encoded_len);
+    } else {
+      pio_usb_bus_usb_transfer(pp, keepalive_encoded, 1);
+    }
+  }
+
+  next_sof_packet();
+  last_frame_us = get_time_us_32();
+}
+
+void __not_in_flash_func(pio_usb_host_frame)(void) {
+  if (!timer_active || sof_only) {
+    return;
+  }
+  last_frame_us = get_time_us_32();
 
   pio_port_t *pp = PIO_USB_PIO_PORT(0);
 
@@ -368,14 +415,7 @@ void __not_in_flash_func(pio_usb_host_frame)(void) {
     }
   }
 
-  sof_count++;
-
-  // SOF counter is 11-bit
-  uint16_t const sof_count_11b = sof_count & 0x7ff;
-  sof_packet[2] = sof_count_11b & 0xff;
-  sof_packet[3] = (calc_usb_crc5(sof_count_11b) << 3) | (sof_count_11b >> 8);
-  sof_packet_encoded_len =
-      pio_usb_ll_encode_tx_data(sof_packet, sizeof(sof_packet), sof_packet_encoded);
+  next_sof_packet();
 }
 
 static bool __no_inline_not_in_flash_func(sof_timer)(repeating_timer_t *_rt) {
