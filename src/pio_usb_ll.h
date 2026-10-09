@@ -137,10 +137,14 @@ void pio_usb_bus_prepare_receive(const pio_port_t *pp);
 int pio_usb_bus_receive_packet_and_handshake(pio_port_t *pp, uint8_t handshake);
 void pio_usb_bus_usb_transfer(pio_port_t *pp, uint8_t *data,
                               uint16_t len);
+void pio_usb_bus_usb_transfer_then_receive(pio_port_t *pp, uint8_t *data,
+                                           uint16_t len);
 
 uint8_t pio_usb_bus_wait_handshake(pio_port_t *pp);
 void pio_usb_bus_send_token(pio_port_t *pp, uint8_t token, uint8_t addr,
                             uint8_t ep_num);
+void pio_usb_bus_send_token_then_receive(pio_port_t *pp, uint8_t token,
+                                         uint8_t addr, uint8_t ep_num);
 
 static __always_inline port_pin_status_t
 pio_usb_bus_get_line_state(root_port_t *root) {

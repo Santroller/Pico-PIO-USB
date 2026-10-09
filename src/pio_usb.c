@@ -82,8 +82,8 @@ static void __no_inline_not_in_flash_func(send_pre)(pio_port_t *pp) {
   pio_sm_set_enabled(pp->pio_usb_rx, pp->sm_eop, true);
 }
 
-void __not_in_flash_func(pio_usb_bus_usb_transfer)(pio_port_t *pp,
-                                              uint8_t *data, uint16_t len) {
+static __always_inline void usb_transfer(pio_port_t *pp, uint8_t *data,
+                                         uint16_t len, bool then_receive) {
 
   uint32_t const bit_cycles = 4u * (pp->low_speed ? pp->clk_div_ls_tx.div_int
                                                   : pp->clk_div_fs_tx.div_int);
@@ -99,13 +99,30 @@ void __not_in_flash_func(pio_usb_bus_usb_transfer)(pio_port_t *pp,
     continue;
   }
   pp->pio_usb_tx->irq = IRQ_TX_ALL_MASK; // clear complete flag
-  busy_wait_at_least_cycles(4u * bit_cycles);
+  if (then_receive) {
+    // The flag fires as EOP starts, and a device may answer 2 bit times after EOP ends. Waiting
+    // out the EOP before arming RX made us miss the first SYNC bits of fast responders (a clone
+    // 360 receiver ACKed SETUP with SYNC two bits short). Arming now is safe: the edge detector
+    // only triggers on K, and the rest of our EOP is SE0 then J.
+    pio_usb_bus_start_receive(pp);
+  } else {
+    busy_wait_at_least_cycles(4u * bit_cycles);
+  }
 }
 
-void __no_inline_not_in_flash_func(pio_usb_bus_send_token)(pio_port_t *pp,
-                                                           uint8_t token,
-                                                           uint8_t addr,
-                                                           uint8_t ep_num) {
+void __not_in_flash_func(pio_usb_bus_usb_transfer)(pio_port_t *pp,
+                                              uint8_t *data, uint16_t len) {
+  usb_transfer(pp, data, len, false);
+}
+
+void __not_in_flash_func(pio_usb_bus_usb_transfer_then_receive)(
+    pio_port_t *pp, uint8_t *data, uint16_t len) {
+  usb_transfer(pp, data, len, true);
+}
+
+static __always_inline void send_token(pio_port_t *pp, uint8_t token,
+                                       uint8_t addr, uint8_t ep_num,
+                                       bool then_receive) {
 
   uint8_t packet[4] = {USB_SYNC, token, 0, 0};
   uint16_t dat = ((uint16_t)(ep_num & 0xf) << 7) | (addr & 0x7f);
@@ -116,7 +133,19 @@ void __no_inline_not_in_flash_func(pio_usb_bus_send_token)(pio_port_t *pp,
   uint8_t packet_encoded[sizeof(packet) * 2 * 7 / 6 + 2];
   uint8_t encoded_len = pio_usb_ll_encode_tx_data(packet, sizeof(packet), packet_encoded);
 
-  pio_usb_bus_usb_transfer(pp, packet_encoded, encoded_len);
+  usb_transfer(pp, packet_encoded, encoded_len, then_receive);
+}
+
+void __no_inline_not_in_flash_func(pio_usb_bus_send_token)(pio_port_t *pp,
+                                                           uint8_t token,
+                                                           uint8_t addr,
+                                                           uint8_t ep_num) {
+  send_token(pp, token, addr, ep_num, false);
+}
+
+void __no_inline_not_in_flash_func(pio_usb_bus_send_token_then_receive)(
+    pio_port_t *pp, uint8_t token, uint8_t addr, uint8_t ep_num) {
+  send_token(pp, token, addr, ep_num, true);
 }
 
 void __no_inline_not_in_flash_func(pio_usb_bus_prepare_receive)(const pio_port_t *pp) {
