@@ -70,6 +70,11 @@ usb_device_t *pio_usb_host_init(const pio_usb_configuration_t *c) {
   pio_usb_bus_init(pp, c, root);
   root->mode = PIO_USB_MODE_HOST;
 
+  // The endpoint pool outlives a deinit. An endpoint left open by a re-init mid-enumeration
+  // (e.g. dev0's EP0 with has_transfer set) would otherwise be reused as "already opened"
+  // and refuse every new transfer, so the next device to attach could never enumerate.
+  memset(pio_usb_ep_pool, 0, sizeof(pio_usb_ep_pool));
+
   float const cpu_freq = (float)clock_get_hz(clk_sys);
   pio_calculate_clkdiv_from_float(cpu_freq / 48000000,
                                   &pp->clk_div_fs_tx.div_int,
