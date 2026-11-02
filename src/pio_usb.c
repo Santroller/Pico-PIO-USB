@@ -82,31 +82,78 @@ static void __no_inline_not_in_flash_func(send_pre)(pio_port_t *pp) {
   pio_sm_set_enabled(pp->pio_usb_rx, pp->sm_eop, true);
 }
 
-static __always_inline void usb_transfer(pio_port_t *pp, uint8_t *data,
-                                         uint16_t len, bool then_receive) {
+static_assert(IRQ_TX_EOP == 0, "slot 0 patch needs IRQ_TX_EOP == 0");
 
-  uint32_t const bit_cycles = 4u * (pp->low_speed ? pp->clk_div_ls_tx.div_int
-                                                  : pp->clk_div_fs_tx.div_int);
+static __always_inline void usb_transfer(pio_port_t *pp, uint8_t *data,
+                                         uint16_t len, bool arm_rx) {
   if (pp->need_pre) {
     send_pre(pp);
+  }
+
+  // Bounds the time from the packet start to the slot 0 patch below
+  uint32_t irq_status = 0;
+  if (arm_rx) {
+    irq_status = save_and_disable_interrupts();
   }
 
   pio_sm_exec(pp->pio_usb_tx, pp->sm_tx, pp->tx_start_instr);
   dma_channel_transfer_from_buffer_now(pp->tx_ch, data, len);
   pp->pio_usb_tx->irq = IRQ_TX_ALL_MASK; // clear complete flag
 
-  while ((pp->pio_usb_tx->irq & IRQ_TX_ALL_MASK) == 0) {
+  bool hw_arm = false;
+  if (arm_rx) {
+    __compiler_memory_barrier(); // keep the checks below after the start
+    // IRQ flags are local to a PIO block
+    hw_arm = pp->pio_usb_tx == pp->pio_usb_rx;
+    if (hw_arm) {
+      // Slot 0 runs only for the EOP, a whole packet later, so patching it
+      // after the start keeps it out of the SETUP/OUT token-to-DATA gap.
+      // irq IRQ_TX_EOP becomes irq clear IRQ_RX_EOP. The fs and ls programs
+      // encode this slot identically, as send_pre() also relies on.
+      pp->pio_usb_tx->instr_mem[pp->offset_tx] =
+          pp->fs_tx_program->instructions[0] | pio_encode_irq_clear(false, IRQ_RX_EOP);
+    }
+    restore_interrupts(irq_status);
+  }
+
+  // After COMP the trailing K padding ends in an OUT stall at PC1, so a CPU
+  // that misses the brief COMP window would poll the PC forever. Once DMA has
+  // queued every byte, a fresh stall can only follow COMP, not a DMA gap.
+  // Done before the EOP wait to keep it out of the COMP window.
+  while (dma_channel_is_busy(pp->tx_ch)) {
     continue;
   }
-  pp->pio_usb_tx->irq = IRQ_TX_ALL_MASK; // clear complete flag
-  if (then_receive) {
-    // The flag fires as EOP starts, and a device may answer 2 bit times after EOP ends. Waiting
-    // out the EOP before arming RX made us miss the first SYNC bits of fast responders (a clone
-    // 360 receiver ACKed SETUP with SYNC two bits short). Arming now is safe: the edge detector
-    // only triggers on K, and the rest of our EOP is SE0 then J.
-    pio_usb_bus_start_receive(pp);
+  uint32_t const stall_mask = 1u << (PIO_FDEBUG_TXSTALL_LSB + pp->sm_tx);
+  pp->pio_usb_tx->fdebug = stall_mask;
+
+  // LS also waits out the EOP's J for the 2-bit inter-packet delay
+  uint32_t const done_pc = PIO_USB_TX_ENCODED_DATA_COMP + (pp->low_speed ? 1 : 0);
+  io_ro_32 *pc = &pp->pio_usb_tx->sm[pp->sm_tx].addr;
+  if (hw_arm) {
+    // A fast reply may already have parked the detector again, but its START
+    // still shows that our EOP was sent
+    while ((pp->pio_usb_rx->irq & (IRQ_RX_COMP_MASK | IRQ_RX_START_MASK)) ==
+           IRQ_RX_COMP_MASK) {
+      continue;
+    }
+    pp->pio_usb_tx->instr_mem[pp->offset_tx] = pp->fs_tx_program->instructions[0];
   } else {
-    busy_wait_at_least_cycles(4u * bit_cycles);
+    // An interrupt between the start and the clear above that outlasts the
+    // packet erases its EOP flag; the post-COMP stall still ends the wait
+    while ((pp->pio_usb_tx->irq & IRQ_TX_ALL_MASK) == 0 &&
+           !(pp->pio_usb_tx->fdebug & stall_mask)) {
+      continue;
+    }
+    pp->pio_usb_tx->irq = IRQ_TX_ALL_MASK; // clear complete flag
+  }
+
+  while (*pc < done_pc && !(pp->pio_usb_tx->fdebug & stall_mask)) {
+    continue;
+  }
+
+  if (arm_rx && !hw_arm) {
+    // The other RX flags were cleared while the detector was parked
+    pp->pio_usb_rx->irq = IRQ_RX_COMP_MASK;
   }
 }
 
@@ -115,14 +162,15 @@ void __not_in_flash_func(pio_usb_bus_usb_transfer)(pio_port_t *pp,
   usb_transfer(pp, data, len, false);
 }
 
-void __not_in_flash_func(pio_usb_bus_usb_transfer_then_receive)(
-    pio_port_t *pp, uint8_t *data, uint16_t len) {
+void __not_in_flash_func(pio_usb_bus_usb_transfer_arm_rx)(pio_port_t *pp,
+                                                     uint8_t *data, uint16_t len) {
   usb_transfer(pp, data, len, true);
 }
 
-static __always_inline void send_token(pio_port_t *pp, uint8_t token,
-                                       uint8_t addr, uint8_t ep_num,
-                                       bool then_receive) {
+void __no_inline_not_in_flash_func(pio_usb_bus_send_token)(pio_port_t *pp,
+                                                           uint8_t token,
+                                                           uint8_t addr,
+                                                           uint8_t ep_num) {
 
   uint8_t packet[4] = {USB_SYNC, token, 0, 0};
   uint16_t dat = ((uint16_t)(ep_num & 0xf) << 7) | (addr & 0x7f);
@@ -133,19 +181,13 @@ static __always_inline void send_token(pio_port_t *pp, uint8_t token,
   uint8_t packet_encoded[sizeof(packet) * 2 * 7 / 6 + 2];
   uint8_t encoded_len = pio_usb_ll_encode_tx_data(packet, sizeof(packet), packet_encoded);
 
-  usb_transfer(pp, packet_encoded, encoded_len, then_receive);
-}
-
-void __no_inline_not_in_flash_func(pio_usb_bus_send_token)(pio_port_t *pp,
-                                                           uint8_t token,
-                                                           uint8_t addr,
-                                                           uint8_t ep_num) {
-  send_token(pp, token, addr, ep_num, false);
-}
-
-void __no_inline_not_in_flash_func(pio_usb_bus_send_token_then_receive)(
-    pio_port_t *pp, uint8_t token, uint8_t addr, uint8_t ep_num) {
-  send_token(pp, token, addr, ep_num, true);
+  // Only IN is answered by the device; SETUP/OUT is followed by our DATA, so
+  // keep the arming checks out of that gap.
+  if (token == USB_PID_IN) {
+    usb_transfer(pp, packet_encoded, encoded_len, true);
+  } else {
+    usb_transfer(pp, packet_encoded, encoded_len, false);
+  }
 }
 
 void __no_inline_not_in_flash_func(pio_usb_bus_prepare_receive)(const pio_port_t *pp) {
@@ -277,7 +319,7 @@ int __no_inline_not_in_flash_func(pio_usb_bus_receive_packet_and_handshake)(
         // Never ACK a packet longer than the buffer: bytes were dropped, so
         // the stored data is truncated even if the rolling CRC matched.
         if (idx >= 4 && idx <= rx_buf_len && crc_match) {
-          pio_usb_bus_usb_transfer(pp, ack_encoded, 5);
+          usb_transfer(pp, ack_encoded, 5, false);
           return idx - 4;
         }
         // Deterministic SYNC realignment. The RX PIO can lock onto a packet a
@@ -317,7 +359,7 @@ int __no_inline_not_in_flash_func(pio_usb_bus_receive_packet_and_handshake)(
               uint16_t rx_crc =
                   (uint16_t)fixed[n - 2] | ((uint16_t)fixed[n - 1] << 8);
               if (c == rx_crc) {
-                pio_usb_bus_usb_transfer(pp, ack_encoded, 5);
+                usb_transfer(pp, ack_encoded, 5, false);
                 for (int16_t i = 0; i < n; i++) {
                   usb_rx_buffer[i] = fixed[i];
                 }
@@ -327,9 +369,9 @@ int __no_inline_not_in_flash_func(pio_usb_bus_receive_packet_and_handshake)(
           }
         }
       } else if (handshake == USB_PID_NAK) {
-        pio_usb_bus_usb_transfer(pp, nak_encoded, 5);
+        usb_transfer(pp, nak_encoded, 5, false);
       } else {
-        pio_usb_bus_usb_transfer(pp, stall_encoded, 5);
+        usb_transfer(pp, stall_encoded, 5, false);
       }
       break;
     } else if (get_time_us_32() - start > 7 ||
