@@ -504,8 +504,10 @@ void __not_in_flash_func(pio_usb_host_frame)(void) {
   // Send SOF
   for (int root_idx = 0; root_idx < PIO_USB_ROOT_PORT_CNT; root_idx++) {
     root_port_t *root = PIO_USB_ROOT_PORT(root_idx);
-    if (!(root->initialized && root->connected && !root->suspended &&
-          connection_check(root))) {
+    // A suspended port can be waiting for enumeration that has already failed.
+    // Only an active reset makes SE0 intentional rather than a disconnect.
+    if (!(root->initialized && root->connected && !root->resetting &&
+          connection_check(root) && !root->suspended)) {
       continue;
     }
     configure_root_port(pp, root);
@@ -633,6 +635,7 @@ void pio_usb_host_port_reset_start(uint8_t root_idx) {
   root_port_t *root = PIO_USB_ROOT_PORT(root_idx);
 
   // bus is not operating while in reset
+  root->resetting = true;
   root->suspended = true;
 
   // Force line state to SE0
@@ -654,6 +657,7 @@ void pio_usb_host_port_reset_end(uint8_t root_idx) {
 
   // bus back to operating
   root->suspended = false;
+  root->resetting = false;
 }
 
 #if PIO_USB_ISO_RING_SIZE

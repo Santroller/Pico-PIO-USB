@@ -103,6 +103,7 @@ typedef struct struct_root_port_t {
   volatile bool connected;
   volatile bool suspended;
   uint8_t mode;
+  volatile bool resetting;
 
   // register interface
   volatile uint32_t ints; // interrupt status

@@ -6,6 +6,7 @@
 #pragma once
 
 #include "hardware/pio.h"
+#include "hardware/timer.h"
 #include "hardware/regs/sysinfo.h"
 #include "pio_usb_configuration.h"
 #include "usb_definitions.h"
@@ -159,8 +160,11 @@ pio_usb_bus_get_line_state(root_port_t *root) {
     hw_clear_bits(&pads_bank0_hw->io[root->pin_dp], PADS_BANK0_GPIO0_IE_BITS);
     hw_clear_bits(&pads_bank0_hw->io[root->pin_dm], PADS_BANK0_GPIO0_IE_BITS);
 
-    // short delay to drain leaked current, required when overclocked CPU, tested with 264Mhz
-    __asm volatile("nop; nop; nop; nop; nop; nop; nop; nop;");
+    // Allow E9 leakage to discharge independently of the CPU clock.
+    uint32_t start = timer_hw->timerawl;
+    while ((uint32_t)(timer_hw->timerawl - start) < 2) {
+      tight_loop_contents();
+    }
 
     hw_set_bits(&pads_bank0_hw->io[root->pin_dp], PADS_BANK0_GPIO0_IE_BITS);
     hw_set_bits(&pads_bank0_hw->io[root->pin_dm], PADS_BANK0_GPIO0_IE_BITS);
