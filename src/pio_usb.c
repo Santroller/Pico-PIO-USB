@@ -477,10 +477,10 @@ static void apply_config(pio_port_t *pp, const pio_usb_configuration_t *c,
   }
 
 #if defined(PICO_PIO_USE_GPIO_BASE) && PICO_PIO_USE_GPIO_BASE+0
-  if (highest_pin > 32) {
-    pio_set_gpio_base(pp->pio_usb_tx, 16);
-    pio_set_gpio_base(pp->pio_usb_rx, 16);
-  }
+  // GP32 itself needs the higher base too. Set it either way, as a host set up again on lower pins would
+  // otherwise keep the base from before
+  pio_set_gpio_base(pp->pio_usb_tx, highest_pin >= 32 ? 16 : 0);
+  pio_set_gpio_base(pp->pio_usb_rx, highest_pin >= 32 ? 16 : 0);
 #else
   (void)highest_pin;
 #endif
