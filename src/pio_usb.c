@@ -788,25 +788,33 @@ void __no_inline_not_in_flash_func(pio_usb_ll_transfer_complete)(
 }
 
 int pio_usb_host_add_port(uint8_t pin_dp, PIO_USB_PINOUT pinout) {
+  pio_port_t *pp = PIO_USB_PIO_PORT(0);
+  uint8_t const pin_dm = pinout == PIO_USB_PINOUT_DPDM ? pin_dp + 1 : pin_dp - 1;
+
+  // Every port shares port 0's state machines, so its pins have to be in the same 32 GPIOs the PIOs can reach
+  uint const base = pio_get_gpio_base(pp->pio_usb_tx);
+  if (pin_dp < base || pin_dm < base || pin_dp >= base + 32 || pin_dm >= base + 32 ||
+      pio_get_gpio_base(pp->pio_usb_rx) != base) {
+    return -1;
+  }
+
   for (int idx = 0; idx < PIO_USB_ROOT_PORT_CNT; idx++) {
     root_port_t *root = PIO_USB_ROOT_PORT(idx);
     if (!root->initialized) {
+      // A port from a host that was deinitialized keeps its old state otherwise (eg still connected)
+      memset(root, 0, sizeof(root_port_t));
       root->pin_dp = pin_dp;
-
-      if (pinout == PIO_USB_PINOUT_DPDM) {
-        root->pin_dm = pin_dp + 1;
-      } else {
-        root->pin_dm = pin_dp - 1;
-      }
+      root->pin_dm = pin_dm;
       root->pinout = pinout;
+      root->mode = PIO_USB_MODE_HOST;
 
       gpio_pull_down(pin_dp);
       gpio_pull_down(root->pin_dm);
-      pio_gpio_init(pio_port[0].pio_usb_tx, pin_dp);
-      pio_gpio_init(pio_port[0].pio_usb_tx, root->pin_dm);
+      pio_gpio_init(pp->pio_usb_tx, pin_dp);
+      pio_gpio_init(pp->pio_usb_tx, root->pin_dm);
       gpio_set_inover(pin_dp, GPIO_OVERRIDE_INVERT);
       gpio_set_inover(root->pin_dm, GPIO_OVERRIDE_INVERT);
-      pio_sm_set_pindirs_with_mask64(pio_port[0].pio_usb_tx, pio_port[0].sm_tx, 0,
+      pio_sm_set_pindirs_with_mask64(pp->pio_usb_tx, pp->sm_tx, 0,
                                    (1ull << pin_dp) | (1ull << root->pin_dm));
       port_pin_drive_setting(root);
       root->initialized = true;

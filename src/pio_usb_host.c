@@ -138,6 +138,23 @@ void pio_usb_host_deinit() {
   if (_alarm_pool) {
     alarm_pool_destroy(_alarm_pool);
   }
+  // Ports added with pio_usb_host_add_port() go with the host: give their pins back, and free the slots so the
+  // next host can add them again
+  for (int root_idx = 1; root_idx < PIO_USB_ROOT_PORT_CNT; root_idx++) {
+    root_port_t *extra = PIO_USB_ROOT_PORT(root_idx);
+    if (extra->initialized) {
+      gpio_set_inover(extra->pin_dp, GPIO_OVERRIDE_NORMAL);
+      gpio_set_inover(extra->pin_dm, GPIO_OVERRIDE_NORMAL);
+      gpio_set_oeover(extra->pin_dp, GPIO_OVERRIDE_NORMAL);
+      gpio_set_oeover(extra->pin_dm, GPIO_OVERRIDE_NORMAL);
+      gpio_set_outover(extra->pin_dp, GPIO_OVERRIDE_NORMAL);
+      gpio_set_outover(extra->pin_dm, GPIO_OVERRIDE_NORMAL);
+      gpio_init(extra->pin_dp);
+      gpio_init(extra->pin_dm);
+      extra->initialized = false;
+      extra->connected = false;
+    }
+  }
   pio_usb_bus_deinit(pp, root);
 }
 
