@@ -84,8 +84,25 @@ static void __no_inline_not_in_flash_func(send_pre)(pio_port_t *pp) {
 
 static_assert(IRQ_TX_EOP == 0, "slot 0 patch needs IRQ_TX_EOP == 0");
 
+// Park the edge detector at its EOP wait and clear the RX flags while it is
+// stopped, the same as the host's park_receiver(). Kept separate so a device
+// can park while its own reply is already on the wire.
+static __always_inline void bus_park_receiver(const pio_port_t *pp) {
+  PIO pio = pp->pio_usb_rx;
+
+  pio_sm_set_enabled(pio, pp->sm_eop, false);
+  pio_sm_restart(pio, pp->sm_eop);
+  pio_sm_exec(pio, pp->sm_eop, pio_encode_jmp(pp->offset_eop));
+  pio->irq = IRQ_RX_ALL_MASK;
+
+  pio_usb_bus_prepare_receive(pp);
+
+  pio_sm_set_enabled(pio, pp->sm_eop, true);
+}
+
 static __always_inline void usb_transfer(pio_port_t *pp, uint8_t *data,
-                                         uint16_t len, bool arm_rx) {
+                                         uint16_t len, bool arm_rx,
+                                         bool park) {
   if (pp->need_pre) {
     send_pre(pp);
   }
@@ -99,6 +116,13 @@ static __always_inline void usb_transfer(pio_port_t *pp, uint8_t *data,
   pio_sm_exec(pp->pio_usb_tx, pp->sm_tx, pp->tx_start_instr);
   dma_channel_transfer_from_buffer_now(pp->tx_ch, data, len);
   pp->pio_usb_tx->irq = IRQ_TX_ALL_MASK; // clear complete flag
+
+  if (park) {
+    // A device answers within the turnaround, so the reply starts first and
+    // the receiver is parked while it goes out. Even a zero length packet
+    // takes 32 bit times, plenty for this.
+    bus_park_receiver(pp);
+  }
 
   bool hw_arm = false;
   if (arm_rx) {
@@ -159,12 +183,17 @@ static __always_inline void usb_transfer(pio_port_t *pp, uint8_t *data,
 
 void __not_in_flash_func(pio_usb_bus_usb_transfer)(pio_port_t *pp,
                                               uint8_t *data, uint16_t len) {
-  usb_transfer(pp, data, len, false);
+  usb_transfer(pp, data, len, false, false);
 }
 
 void __not_in_flash_func(pio_usb_bus_usb_transfer_arm_rx)(pio_port_t *pp,
                                                      uint8_t *data, uint16_t len) {
-  usb_transfer(pp, data, len, true);
+  usb_transfer(pp, data, len, true, false);
+}
+
+void __not_in_flash_func(pio_usb_bus_usb_transfer_park_arm_rx)(pio_port_t *pp,
+                                                          uint8_t *data, uint16_t len) {
+  usb_transfer(pp, data, len, true, true);
 }
 
 void __no_inline_not_in_flash_func(pio_usb_bus_send_token)(pio_port_t *pp,
@@ -184,9 +213,9 @@ void __no_inline_not_in_flash_func(pio_usb_bus_send_token)(pio_port_t *pp,
   // Only IN is answered by the device; SETUP/OUT is followed by our DATA, so
   // keep the arming checks out of that gap.
   if (token == USB_PID_IN) {
-    usb_transfer(pp, packet_encoded, encoded_len, true);
+    usb_transfer(pp, packet_encoded, encoded_len, true, false);
   } else {
-    usb_transfer(pp, packet_encoded, encoded_len, false);
+    usb_transfer(pp, packet_encoded, encoded_len, false, false);
   }
 }
 
@@ -319,7 +348,7 @@ int __no_inline_not_in_flash_func(pio_usb_bus_receive_packet_and_handshake)(
         // Never ACK a packet longer than the buffer: bytes were dropped, so
         // the stored data is truncated even if the rolling CRC matched.
         if (idx >= 4 && idx <= rx_buf_len && crc_match) {
-          usb_transfer(pp, ack_encoded, 5, false);
+          usb_transfer(pp, ack_encoded, 5, false, false);
           return idx - 4;
         }
         // Deterministic SYNC realignment. The RX PIO can lock onto a packet a
@@ -359,7 +388,7 @@ int __no_inline_not_in_flash_func(pio_usb_bus_receive_packet_and_handshake)(
               uint16_t rx_crc =
                   (uint16_t)fixed[n - 2] | ((uint16_t)fixed[n - 1] << 8);
               if (c == rx_crc) {
-                usb_transfer(pp, ack_encoded, 5, false);
+                usb_transfer(pp, ack_encoded, 5, false, false);
                 for (int16_t i = 0; i < n; i++) {
                   usb_rx_buffer[i] = fixed[i];
                 }
@@ -375,9 +404,9 @@ int __no_inline_not_in_flash_func(pio_usb_bus_receive_packet_and_handshake)(
           return idx - 4;
         }
       } else if (handshake == USB_PID_NAK) {
-        usb_transfer(pp, nak_encoded, 5, false);
+        usb_transfer(pp, nak_encoded, 5, false, false);
       } else {
-        usb_transfer(pp, stall_encoded, 5, false);
+        usb_transfer(pp, stall_encoded, 5, false, false);
       }
       break;
     } else if (get_time_us_32() - start > 7 ||
@@ -673,7 +702,12 @@ static inline __force_inline void prepare_tx_data(endpoint_t *ep) {
   buffer[0] = USB_SYNC;
   buffer[1] = (ep->data_id == 1) ? USB_PID_DATA1
                                  : USB_PID_DATA0; // USB_PID_SETUP also DATA0
-  memcpy(buffer + 2, ep->app_buf, xact_len);
+  // Not memcpy: a device's packet handler prepares the next packet from an
+  // interrupt that keeps running while the other core writes flash, and the
+  // SDK's memcpy wrapper is in flash
+  for (uint16_t i = 0; i < xact_len; i++) {
+    buffer[2 + i] = ep->app_buf[i];
+  }
 
   uint16_t const crc16 = calc_usb_crc16(ep->app_buf, xact_len);
   buffer[2 + xact_len] = crc16 & 0xff;
@@ -703,6 +737,9 @@ bool __no_inline_not_in_flash_func(pio_usb_ll_transfer_start)(endpoint_t *ep,
 
   ep->transfer_started = false;
   ep->transfer_aborted = false;
+  // A device's packet handler can run on the other core, so everything above
+  // (the encoded data included) has to land before the transfer shows up
+  __compiler_memory_barrier();
   ep->has_transfer = true;
 
   return true;

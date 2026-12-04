@@ -142,6 +142,11 @@ void pio_usb_bus_usb_transfer(pio_port_t *pp, uint8_t *data,
 // parked by the caller, at its EOP
 void pio_usb_bus_usb_transfer_arm_rx(pio_port_t *pp, uint8_t *data,
                                      uint16_t len);
+// For a device's reply: starts transmitting straight away, to stay inside the
+// turnaround, then parks the receiver while the packet goes out and releases
+// it at the EOP, ready for the host's handshake
+void pio_usb_bus_usb_transfer_park_arm_rx(pio_port_t *pp, uint8_t *data,
+                                          uint16_t len);
 
 uint8_t pio_usb_bus_wait_handshake(pio_port_t *pp);
 // An IN token is sent armed, like pio_usb_bus_usb_transfer_arm_rx()
