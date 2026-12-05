@@ -626,8 +626,9 @@ void __no_inline_not_in_flash_func(pio_usb_ll_configure_endpoint)(
   ep->data_id = 0;
 }
 
-// Encode transfer data to 2bit sequence represents TX PIO instruction address
-uint8_t __no_inline_not_in_flash_func(pio_usb_ll_encode_tx_data)(
+// Encode transfer data to 2bit sequence represents TX PIO instruction address.
+// noipa: GCC otherwise makes constant-propagated clones of this ~1.8KB RAM function for some callers
+__attribute__((noipa)) uint8_t __no_inline_not_in_flash_func(pio_usb_ll_encode_tx_data)(
     uint8_t const *buffer, uint8_t buffer_len, uint8_t *encoded_data) {
   uint16_t bit_idx = 0;
   int current_state = 1;
