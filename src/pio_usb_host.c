@@ -989,6 +989,15 @@ static int __no_inline_not_in_flash_func(usb_out_transaction)(pio_port_t *pp,
   park_receiver(pp);
   pio_usb_bus_send_token(pp, USB_PID_OUT, ep->dev_addr, ep->ep_num);
 
+  if (PIO_USB_HOST_ISOCHRONOUS && (ep->attr & 0x03) == EP_ATTR_ISOCHRONOUS) {
+    // Isochronous OUT has no handshake, so it always counts as sent. A longer
+    // transfer goes out as one full packet a frame.
+    pio_usb_bus_usb_transfer(pp, ep->buffer, ep->encoded_data_len);
+    end_transaction(pp);
+    pio_usb_ll_transfer_continue(ep, xact_len);
+    return 0;
+  }
+
   pio_usb_bus_usb_transfer_arm_rx(pp, ep->buffer, ep->encoded_data_len);
 
   pio_usb_bus_wait_handshake(pp);

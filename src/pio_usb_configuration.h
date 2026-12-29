@@ -51,7 +51,7 @@ typedef struct {
 
 #define PIO_USB_EP_SIZE 64
 
-// Host support for isochronous IN endpoints.
+// Host support for isochronous endpoints. IN packets go through the ring.
 #ifndef PIO_USB_ISO_RING_SIZE
 #define PIO_USB_ISO_RING_SIZE 0
 #endif

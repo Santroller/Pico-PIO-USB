@@ -701,8 +701,10 @@ static inline __force_inline void prepare_tx_data(endpoint_t *ep) {
   uint16_t const xact_len = pio_usb_ll_get_transaction_len(ep);
   uint8_t buffer[PIO_USB_EP_SIZE + 4];
   buffer[0] = USB_SYNC;
-  buffer[1] = (ep->data_id == 1) ? USB_PID_DATA1
-                                 : USB_PID_DATA0; // USB_PID_SETUP also DATA0
+  // USB_PID_SETUP also DATA0, and so is every full speed isochronous packet
+  buffer[1] = (ep->data_id == 1 && (ep->attr & 0x03) != EP_ATTR_ISOCHRONOUS)
+                  ? USB_PID_DATA1
+                  : USB_PID_DATA0;
   // Not memcpy: a device's packet handler prepares the next packet from an
   // interrupt that keeps running while the other core writes flash, and the
   // SDK's memcpy wrapper is in flash
